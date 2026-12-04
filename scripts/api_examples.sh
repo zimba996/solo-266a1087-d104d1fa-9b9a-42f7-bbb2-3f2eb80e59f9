@@ -9,6 +9,7 @@
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://localhost:8000}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -78,5 +79,35 @@ curl -sS -X POST -H 'Content-Type: application/json' \
 
 say "12) volume stats"
 curl -sS "$BASE_URL/volume/stats" | python3 -m json.tool
+
+say "13) FORENSICS: Merkle root digest of the committed volume state"
+ROOT="$(curl -sS "$BASE_URL/volume/digest" | python3 -c 'import sys,json;print(json.load(sys.stdin)["root"])')"
+curl -sS "$BASE_URL/volume/digest" | python3 -m json.tool
+echo "saved root: $ROOT"
+
+say "14) proof for the all-zero block at LBA 5 -> verified OFFLINE against the root"
+curl -sS "$BASE_URL/blocks/5/proof?expected_root=$ROOT" > "$TMP/proof5.json"
+python3 -c 'import sys,json; p=json.load(open(sys.argv[1])); print("state:", p["state"], "| path steps:", len(p["proof"]))' "$TMP/proof5.json"
+python3 "$SCRIPT_DIR/verify_proof.py" --root "$ROOT" --lba 5 --proof "$TMP/proof5.json"
+
+say "15) proof for the hole at LBA 4 -> hole marker, also verified offline"
+curl -sS "$BASE_URL/blocks/4/proof?expected_root=$ROOT" > "$TMP/proof4.json"
+python3 -c 'import sys,json; p=json.load(open(sys.argv[1])); print("state:", p["state"], "| has data:", "data_base64" in p)' "$TMP/proof4.json"
+python3 "$SCRIPT_DIR/verify_proof.py" --root "$ROOT" --lba 4 --proof "$TMP/proof4.json"
+
+say "16) a wrong/stale root is rejected with 409"
+curl -sS -o /dev/null -w "status=%{http_code}\n" \
+  "$BASE_URL/blocks/5/proof?expected_root=0000000000000000000000000000000000000000000000000000000000000000"
+
+say "17) a committed write moves the root: old root 409, new root verifies"
+curl -sS -X PUT --data-binary "@$TMP/b2.bin" "$BASE_URL/blocks/0" >/dev/null
+NEW_ROOT="$(curl -sS "$BASE_URL/volume/digest" | python3 -c 'import sys,json;print(json.load(sys.stdin)["root"])')"
+echo "old root: $ROOT"
+echo "new root: $NEW_ROOT"
+echo "old root now rejected:"
+curl -sS -o /dev/null -w "status=%{http_code}\n" "$BASE_URL/blocks/0/proof?expected_root=$ROOT"
+echo "new root accepted and verified offline:"
+curl -sS "$BASE_URL/blocks/0/proof?expected_root=$NEW_ROOT" > "$TMP/proof0.json"
+python3 "$SCRIPT_DIR/verify_proof.py" --root "$NEW_ROOT" --lba 0 --proof "$TMP/proof0.json"
 
 say "done"

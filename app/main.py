@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import Body, FastAPI, Request, Response
+from fastapi import Body, FastAPI, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -120,3 +120,29 @@ def move_blocks(body: MoveRequest) -> dict:
         "moved_blocks": result.moved_blocks,
         "rewritten_blocks": result.rewritten_blocks,
     }
+
+
+@app.get("/volume/digest", tags=["forensics"])
+def volume_digest() -> dict:
+    """SHA-256 Merkle root digest over the committed volume state."""
+    return get_storage().volume_digest()
+
+
+@app.get(
+    "/blocks/{lba}/proof",
+    tags=["forensics"],
+    responses={409: {"description": "expected root does not match committed state"}},
+)
+def block_proof(
+    lba: int,
+    expected_root: str = Query(
+        ..., description="expected volume digest (64 hex chars) from /volume/digest"
+    ),
+) -> dict:
+    """Single-block proof checked against ``expected_root``.
+
+    The root check and the proof come from the same committed snapshot.  On
+    a match the response carries the block body (base64) or a hole marker
+    plus the Merkle path; on a mismatch it fails with 409.
+    """
+    return get_storage().block_proof(lba, expected_root)

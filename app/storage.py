@@ -9,13 +9,29 @@ allocated, not as a hole.
 
 from __future__ import annotations
 
+import base64
 import os
+import re
 import sqlite3
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
+
+from .merkle import (
+    ALGORITHM,
+    HOLE_LEAF_HASH,
+    hash_data_leaf,
+    merkle_proof,
+    merkle_root,
+    tree_height,
+    volume_digest_bytes,
+    zero_subtree_hashes,
+)
 
 BLOCK_SIZE = 4096
 DEFAULT_VOLUME_BLOCKS = 1024
+
+_ROOT_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 class VolumeError(Exception):
@@ -39,6 +55,16 @@ class DestinationOccupiedError(VolumeError):
 
 class InvalidBlockSizeError(VolumeError):
     status_code = 422
+
+
+class InvalidRootFormatError(VolumeError):
+    status_code = 422
+
+
+class RootMismatchError(VolumeError):
+    """The expected root does not match the committed volume state."""
+
+    status_code = 409
 
 
 @dataclass(frozen=True)
@@ -199,6 +225,129 @@ class VolumeStorage:
             "allocated_blocks": allocated,
             "hole_blocks": self.volume_blocks - allocated,
         }
+
+    # ------------------------------------------------------------------ forensics
+    @contextmanager
+    def _snapshot_conn(self):
+        """A fresh connection reading one committed snapshot of the volume.
+
+        The database runs in WAL mode, so this read transaction observes a
+        single committed state and never blocks — nor is blocked by — the
+        serialized writer on the main connection.  Writes, frees and moves
+        (including ones later rolled back) on the main connection therefore
+        cannot leak into a digest or proof: only committed rows are visible.
+        """
+        conn = sqlite3.connect(
+            self.db_path,
+            check_same_thread=False,
+            isolation_level=None,
+            timeout=30.0,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")
+        try:
+            conn.execute("BEGIN")  # deferred: snapshot starts at first read
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _snapshot_leaves(conn: sqlite3.Connection) -> tuple[list[int], list[bytes]]:
+        """Sorted allocated LBAs and their data-leaf hashes within ``conn``.
+
+        Only allocated blocks are visited; holes contribute through the
+        precomputed all-hole subtree hashes instead of per-block enumeration.
+        """
+        lbas: list[int] = []
+        leaf_hashes: list[bytes] = []
+        for row in conn.execute("SELECT lba, data FROM blocks ORDER BY lba"):
+            lbas.append(row["lba"])
+            leaf_hashes.append(hash_data_leaf(bytes(row["data"])))
+        return lbas, leaf_hashes
+
+    def volume_digest(self) -> dict:
+        """Merkle root digest over the currently committed volume state."""
+        height = tree_height(self.volume_blocks)
+        zeros = zero_subtree_hashes(height)
+        with self._snapshot_conn() as conn:
+            lbas, leaf_hashes = self._snapshot_leaves(conn)
+            root = merkle_root(height, lbas, leaf_hashes, zeros)
+            allocated = len(lbas)
+        digest = volume_digest_bytes(self.volume_blocks, BLOCK_SIZE, root)
+        return {
+            "algorithm": ALGORITHM,
+            "root": digest.hex(),
+            "merkle_root": root.hex(),
+            "volume_blocks": self.volume_blocks,
+            "block_size": BLOCK_SIZE,
+            "tree_height": height,
+            "padded_leaves": 1 << height,
+            "allocated_blocks": allocated,
+            "hole_blocks": self.volume_blocks - allocated,
+        }
+
+    def block_proof(self, lba: int, expected_root: str) -> dict:
+        """Single-block Merkle proof, gated on the expected volume root.
+
+        The root check and the proof are produced inside one read
+        transaction, so both describe the same committed volume state.  If
+        the committed digest differs from ``expected_root`` the call fails
+        with :class:`RootMismatchError` and no proof is returned.
+        """
+        self._check_lba(lba)
+        if not isinstance(expected_root, str) or not _ROOT_HEX_RE.match(expected_root):
+            raise InvalidRootFormatError(
+                "expected_root must be 64 hexadecimal characters",
+                {"expected_root": expected_root},
+            )
+        expected = expected_root.lower()
+        height = tree_height(self.volume_blocks)
+        zeros = zero_subtree_hashes(height)
+        with self._snapshot_conn() as conn:
+            lbas, leaf_hashes = self._snapshot_leaves(conn)
+            root = merkle_root(height, lbas, leaf_hashes, zeros)
+            digest = volume_digest_bytes(self.volume_blocks, BLOCK_SIZE, root).hex()
+            if digest != expected:
+                raise RootMismatchError(
+                    "expected root does not match the committed volume state",
+                    {"expected_root": expected, "current_root": digest},
+                )
+            row = conn.execute(
+                "SELECT data FROM blocks WHERE lba = ?", (lba,)
+            ).fetchone()
+            if row is None:
+                state = "hole"
+                payload = None
+                leaf = HOLE_LEAF_HASH
+            else:
+                state = "allocated"
+                payload = bytes(row["data"])
+                leaf = hash_data_leaf(payload)
+            path = merkle_proof(height, lba, lbas, leaf_hashes, zeros)
+
+        result = {
+            "algorithm": ALGORITHM,
+            "lba": lba,
+            "state": state,
+            "leaf_hash": leaf.hex(),
+            "proof": [
+                {"position": position, "hash": sibling.hex()}
+                for position, sibling in path
+            ],
+            "merkle_root": root.hex(),
+            "root": digest,
+            "volume_blocks": self.volume_blocks,
+            "block_size": BLOCK_SIZE,
+            "tree_height": height,
+        }
+        if payload is not None:
+            result["data_base64"] = base64.b64encode(payload).decode("ascii")
+        return result
 
     # ------------------------------------------------------------------ the move
     def move_blocks(self, source: int, destination: int, count: int) -> MoveResult:
